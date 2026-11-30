@@ -1930,6 +1930,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
     let mut housing_ways: HashSet<u64> = HashSet::new();
     let mut tagged_parts: HashSet<u64> = HashSet::new();
     let mut way_height: HashMap<u64, f64> = HashMap::new();
+    let mut way_base: HashMap<u64, f64> = HashMap::new();
     for w in elements(ways).filter(|w| needed_ways.contains(&w.id)) {
         if let Some(ns) = w.nodes.as_ref() {
             way_nodes.insert(w.id, ns);
@@ -1942,6 +1943,9 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
             }
             if let Some(h) = t.get("height").and_then(|h| parse_length_m(h)) {
                 way_height.insert(w.id, h);
+            }
+            if let Some(b) = raised_base_m(t) {
+                way_base.insert(w.id, b);
             }
             way_hint.insert(w.id, building_style_hint(t));
             if let Some(y) = year_for_parts(t) {
@@ -2043,6 +2047,9 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
         let mut has_relation_part = false;
         let mut tallest_part: Option<f64> = None;
         let mut part_rings: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut raised_rings: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut lowest_raised: Option<f64> = None;
+        let mut ground_top: Option<f64> = None;
         for m in &rel.members {
             if !m.role.trim().eq_ignore_ascii_case("part") {
                 continue;
@@ -2056,8 +2063,15 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
                     }
                 }
                 "way" => {
+                    let ring = way_ring(m.r#ref);
                     if way_ground.get(&m.r#ref).copied().unwrap_or(true) {
-                        part_rings.extend(way_ring(m.r#ref));
+                        part_rings.extend(ring);
+                        if let Some(&h) = way_height.get(&m.r#ref) {
+                            ground_top = Some(ground_top.map_or(h, |t: f64| t.max(h)));
+                        }
+                    } else if let (Some(r), Some(&b)) = (ring, way_base.get(&m.r#ref)) {
+                        raised_rings.push(r);
+                        lowest_raised = Some(lowest_raised.map_or(b, |l: f64| l.min(b)));
                     }
                     if let Some(&h) = way_height.get(&m.r#ref) {
                         tallest_part = Some(tallest_part.map_or(h, |t: f64| t.max(h)));
@@ -2071,6 +2085,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
             continue;
         }
         let parts: Vec<&[(f64, f64)]> = part_rings.iter().map(Vec::as_slice).collect();
+        let raised: Vec<&[(f64, f64)]> = raised_rings.iter().map(Vec::as_slice).collect();
 
         for m in &rel.members {
             let r = m.role.trim();
@@ -2099,7 +2114,10 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
             // Keep the outline when the parts are too sparse to stand in for it.
             if kind == "way" && !has_relation_part {
                 if let Some(outline) = way_ring(m.r#ref).filter(|r| ring_area(r) > 0.0) {
-                    if !parts_cover(&[outline], &parts) {
+                    let top = way_height.get(&m.r#ref).copied().or(tallest_part);
+                    if !parts_cover(std::slice::from_ref(&outline), &parts)
+                        && !raised_parts_replace(&outline, &raised, lowest_raised, ground_top, top)
+                    {
                         continue;
                     }
                 }
@@ -2109,6 +2127,36 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
         }
     }
     suppressed
+}
+
+/// Raised parts starting at or above this share of their building's height are no podium's
+/// roof: the storeys under them are open air.
+const MAX_PODIUM_SHARE: f64 = 0.5;
+
+/// Metres above the ground a raised part starts, from `min_height` or `building:min_level`.
+fn raised_base_m(tags: &HashMap<String, String>) -> Option<f64> {
+    let metres = |k: &str| tags.get(k).and_then(|v| parse_length_m(v));
+    metres("min_height")
+        .or_else(|| metres("building:min_level").map(|l| storeys_m(l, 4.0)))
+        .filter(|b| b.is_finite() && *b > 0.0)
+}
+
+/// Whether raised parts stand in for their outline although the ground parts are too sparse
+/// to: they cover it, start too high for a podium, and stand on ground parts reaching up to
+/// them. The CN Tower's pod at 330 m of 553 m on its shaft, over open air.
+fn raised_parts_replace(
+    outline: &[(f64, f64)],
+    raised: &[&[(f64, f64)]],
+    lowest_raised: Option<f64>,
+    ground_top: Option<f64>,
+    top: Option<f64>,
+) -> bool {
+    let (Some(base), Some(held), Some(top)) = (lowest_raised, ground_top, top) else {
+        return false;
+    };
+    held >= base
+        && base >= MAX_PODIUM_SHARE * top
+        && parts_cover(&[outline.to_vec()], raised)
 }
 
 // Shoelace area of a closed lat/lon ring; lon scaled by cos(lat) so only the ratio matters.
@@ -3555,6 +3603,65 @@ mod outline_suppression_tests {
         );
 
         assert!(!suppressed.contains(&("way", 100)));
+    }
+
+    // The parts of a relation whose outline is `outline`, run through suppression.
+    fn suppressed_under(outline: PartSpec, parts: &[PartSpec]) -> OutlineSuppression {
+        let mut ways = Vec::new();
+        let mut nodes = Vec::new();
+        let mut members = vec![member("way", 1, "outline")];
+        for (i, (corners, tags)) in std::iter::once(&outline).chain(parts).enumerate() {
+            let (w, n) = boxed(1 + i as u64, *corners, tags);
+            if i > 0 {
+                members.push(member("way", w.id, "part"));
+            }
+            ways.push(w);
+            nodes.extend(n);
+        }
+        compute_outline_suppression(
+            &[building_relation(members)],
+            &ways,
+            &nodes,
+            &mut PartGroups::new(),
+            &mut HousingRelationParts::new(),
+        )
+    }
+
+    const POD: [f64; 4] = [0.0, 0.0, 0.0005, 0.0005];
+    const SHAFT: [f64; 4] = [0.0002, 0.0002, 0.0003, 0.0003];
+
+    // The CN Tower: its outline is the pod's ring, the pod starts at 330 m of 553 m and
+    // stands on a slim shaft. Kept, the outline was lowered to a 330 m drum as wide as the
+    // pod, so the pod never showed.
+    #[test]
+    fn a_tower_pod_on_its_shaft_replaces_the_outline() {
+        let s = suppressed_under(
+            (POD, &[("building", "yes"), ("man_made", "tower"), ("height", "553")]),
+            &[
+                (SHAFT, &[("building:part", "yes"), ("height", "440")]),
+                (POD, &[("building:part", "yes"), ("min_height", "330"), ("height", "360")]),
+            ],
+        );
+        assert!(s.contains(&("way", 1)));
+    }
+
+    // A podium is low: the Empire State's stack starts 22 m up, so its outline stays to fill
+    // the storeys below, and so does a hall under a roof no ground part holds up.
+    #[test]
+    fn low_or_unheld_raised_parts_keep_the_outline() {
+        let empire = suppressed_under(
+            (POD, &[("building", "office"), ("height", "443")]),
+            &[
+                (SHAFT, &[("building:part", "yes"), ("height", "443")]),
+                (POD, &[("building:part", "yes"), ("min_height", "22"), ("height", "75")]),
+            ],
+        );
+        assert!(!empire.contains(&("way", 1)));
+        let hall = suppressed_under(
+            (POD, &[("building", "train_station"), ("height", "12")]),
+            &[(POD, &[("building:part", "roof"), ("min_height", "8"), ("height", "12")])],
+        );
+        assert!(!hall.contains(&("way", 1)));
     }
 
     // Sub-relation parts carry no way geometry, so fall back to always suppressing.
