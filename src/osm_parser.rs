@@ -1980,6 +1980,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
     // and that multipolygon carries the building's tags: Philadelphia City Hall's listing and
     // type sit on it, not on the relation of its parts.
     let mut ring_owner: HashMap<u64, &HashMap<String, String>> = HashMap::new();
+    let mut multipolygon_outers: Vec<(u64, Vec<u64>)> = Vec::new();
     for rel in elements(relations) {
         let Some(tags) = &rel.tags else { continue };
         if tags.get("type").map(|t| t.as_str()) != Some("multipolygon")
@@ -1987,11 +1988,14 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
         {
             continue;
         }
+        let mut outers = Vec::new();
         for m in rel.members.iter().filter(|m| m.r#type == "way") {
             if is_outline(m.role.trim()) {
                 ring_owner.entry(m.r#ref).or_insert(tags);
+                outers.push(m.r#ref);
             }
         }
+        multipolygon_outers.push((rel.id, outers));
     }
 
     let mut suppressed: OutlineSuppression = HashSet::new();
@@ -2047,8 +2051,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
         let mut has_relation_part = false;
         let mut tallest_part: Option<f64> = None;
         let mut part_rings: Vec<Vec<(f64, f64)>> = Vec::new();
-        let mut raised_rings: Vec<Vec<(f64, f64)>> = Vec::new();
-        let mut lowest_raised: Option<f64> = None;
+        let mut raised_rings: Vec<(Vec<(f64, f64)>, f64)> = Vec::new();
         let mut ground_top: Option<f64> = None;
         for m in &rel.members {
             if !m.role.trim().eq_ignore_ascii_case("part") {
@@ -2070,8 +2073,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
                             ground_top = Some(ground_top.map_or(h, |t: f64| t.max(h)));
                         }
                     } else if let (Some(r), Some(&b)) = (ring, way_base.get(&m.r#ref)) {
-                        raised_rings.push(r);
-                        lowest_raised = Some(lowest_raised.map_or(b, |l: f64| l.min(b)));
+                        raised_rings.push((r, b));
                     }
                     if let Some(&h) = way_height.get(&m.r#ref) {
                         tallest_part = Some(tallest_part.map_or(h, |t: f64| t.max(h)));
@@ -2085,7 +2087,8 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
             continue;
         }
         let parts: Vec<&[(f64, f64)]> = part_rings.iter().map(Vec::as_slice).collect();
-        let raised: Vec<&[(f64, f64)]> = raised_rings.iter().map(Vec::as_slice).collect();
+        let raised: Vec<(&[(f64, f64)], f64)> =
+            raised_rings.iter().map(|(r, b)| (r.as_slice(), *b)).collect();
 
         for m in &rel.members {
             let r = m.role.trim();
@@ -2116,7 +2119,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
                 if let Some(outline) = way_ring(m.r#ref).filter(|r| ring_area(r) > 0.0) {
                     let top = way_height.get(&m.r#ref).copied().or(tallest_part);
                     if !parts_cover(std::slice::from_ref(&outline), &parts)
-                        && !raised_parts_replace(&outline, &raised, lowest_raised, ground_top, top)
+                        && !raised_parts_replace(&outline, &raised, ground_top, top)
                     {
                         continue;
                     }
@@ -2126,12 +2129,19 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
             suppressed.insert((kind, m.r#ref));
         }
     }
+    // A multipolygon whose rings are all replaced outlines is the same building drawn again;
+    // left standing, it hides the parts (the Sky Tower, Auckland).
+    for (id, outers) in multipolygon_outers {
+        if !outers.is_empty() && outers.iter().all(|w| suppressed.contains(&("way", *w))) {
+            suppressed.insert(("relation", id));
+        }
+    }
     suppressed
 }
 
 /// Raised parts starting at or above this share of their building's height are no podium's
-/// roof: the storeys under them are open air.
-const MAX_PODIUM_SHARE: f64 = 0.5;
+/// roof: the storeys under them are open air. The Sky Tower's pod starts at 48%.
+const MAX_PODIUM_SHARE: f64 = 0.4;
 
 /// Metres above the ground a raised part starts, from `min_height` or `building:min_level`.
 fn raised_base_m(tags: &HashMap<String, String>) -> Option<f64> {
@@ -2143,20 +2153,28 @@ fn raised_base_m(tags: &HashMap<String, String>) -> Option<f64> {
 
 /// Whether raised parts stand in for their outline although the ground parts are too sparse
 /// to: they cover it, start too high for a podium, and stand on ground parts reaching up to
-/// them. The CN Tower's pod at 330 m of 553 m on its shaft, over open air.
+/// them. The CN Tower's pod at 330 m of 553 m on its shaft, over open air. Only raised parts
+/// large enough to set the storeys under them (`PODIUM_PART_SHARE`) count for where they
+/// start, so a collar round a shaft is no podium roof.
 fn raised_parts_replace(
     outline: &[(f64, f64)],
-    raised: &[&[(f64, f64)]],
-    lowest_raised: Option<f64>,
+    raised: &[(&[(f64, f64)], f64)],
     ground_top: Option<f64>,
     top: Option<f64>,
 ) -> bool {
-    let (Some(base), Some(held), Some(top)) = (lowest_raised, ground_top, top) else {
+    let outline_area = ring_area(outline);
+    let base = raised
+        .iter()
+        .filter(|(r, _)| ring_area(r) >= PODIUM_PART_SHARE * outline_area)
+        .map(|&(_, b)| b)
+        .reduce(f64::min);
+    let (Some(base), Some(held), Some(top)) = (base, ground_top, top) else {
         return false;
     };
+    let rings: Vec<&[(f64, f64)]> = raised.iter().map(|&(r, _)| r).collect();
     held >= base
         && base >= MAX_PODIUM_SHARE * top
-        && parts_cover(&[outline.to_vec()], raised)
+        && parts_cover(&[outline.to_vec()], &rings)
 }
 
 // Shoelace area of a closed lat/lon ring; lon scaled by cos(lat) so only the ratio matters.
@@ -3662,6 +3680,79 @@ mod outline_suppression_tests {
             &[(POD, &[("building:part", "roof"), ("min_height", "8"), ("height", "12")])],
         );
         assert!(!hall.contains(&("way", 1)));
+    }
+
+    // The Sky Tower, Auckland, as Overpass serves it: an untagged outline, a shaft to 182 m,
+    // a slim collar at 35 m, and the pod from 159 m of 328 m. The collar is no podium roof,
+    // and a pod just under half the height still stands over open air.
+    #[test]
+    fn a_pod_just_under_half_way_up_replaces_the_outline() {
+        const COLLAR: [f64; 4] = [0.00015, 0.00015, 0.00035, 0.00035];
+        let s = suppressed_under(
+            (POD, &[]),
+            &[
+                (SHAFT, &[("building:part", "yes"), ("height", "182")]),
+                (COLLAR, &[("building:part", "yes"), ("min_height", "35"), ("height", "45")]),
+                (POD, &[("building:part", "yes"), ("min_height", "159"), ("height", "179")]),
+                (SHAFT, &[("building:part", "yes"), ("min_height", "290"), ("height", "328")]),
+            ],
+        );
+        assert!(s.contains(&("way", 1)));
+    }
+
+    // A building multipolygon over `outers`, with the building's tags.
+    fn building_multipolygon(id: u64, outers: &[u64]) -> OsmElement {
+        OsmElement {
+            r#type: "relation".into(),
+            id,
+            lat: None,
+            lon: None,
+            nodes: None,
+            tags: Some(HashMap::from([
+                ("type".to_string(), "multipolygon".to_string()),
+                ("building".to_string(), "yes".to_string()),
+                ("height".to_string(), "328".to_string()),
+            ])),
+            members: outers.iter().map(|&w| member("way", w, "outer")).collect(),
+        }
+    }
+
+    // The Sky Tower, Auckland: its building relation's outline is also the outer ring of a
+    // building multipolygon carrying the tower's tags. With the outline gone, that
+    // multipolygon still stood as a 40 m drum from the ground to the top over the pod.
+    #[test]
+    fn a_multipolygon_on_a_replaced_outline_goes_with_it() {
+        let run = |outers: &[u64]| {
+            let mut ways = Vec::new();
+            let mut nodes = Vec::new();
+            for (id, corners, tags) in [
+                (1, POD, &[][..]),
+                (2, SHAFT, &[("building:part", "yes"), ("height", "182")][..]),
+                (3, POD, &[("building:part", "yes"), ("min_height", "182"), ("height", "236")][..]),
+                (4, SHAFT, &[][..]),
+            ] {
+                let (w, n) = boxed(id, corners, tags);
+                ways.push(w);
+                nodes.extend(n);
+            }
+            let rel = building_relation(vec![
+                member("way", 1, "outline"),
+                member("way", 2, "part"),
+                member("way", 3, "part"),
+            ]);
+            compute_outline_suppression(
+                &[rel, building_multipolygon(9, outers)],
+                &ways,
+                &nodes,
+                &mut PartGroups::new(),
+                &mut HousingRelationParts::new(),
+            )
+        };
+        let tower = run(&[1]);
+        assert!(tower.contains(&("way", 1)));
+        assert!(tower.contains(&("relation", 9)));
+        // A multipolygon with a ring of its own beyond the outline is more than the outline.
+        assert!(!run(&[1, 4]).contains(&("relation", 9)));
     }
 
     // Sub-relation parts carry no way geometry, so fall back to always suppressing.
