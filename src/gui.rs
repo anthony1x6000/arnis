@@ -171,6 +171,11 @@ fn prewarm_scratch() -> Result<NewWorldCleanup, String> {
 }
 
 pub fn run_gui() -> Result<(), String> {
+    // Before any thread reads the environment; the runs the app starts inherit it.
+    unsafe {
+        env::set_var(crate::retrieve_data::APP_RUN_ENV, "1");
+    }
+
     // Configure thread pool with 90% CPU cap to keep system responsive
     crate::floodfill_cache::configure_rayon_thread_pool(0.9);
 
@@ -2845,6 +2850,7 @@ fn gui_start_generation(
     world_format: String,
     rotation_angle: f64,
     align_to_streets: bool,
+    lowered_streets: bool,
     gamemode: String,
     world_time: i64,
     world_type: String,
@@ -3247,6 +3253,7 @@ fn gui_start_generation(
                 spawn_lng: None,
                 rotation: rotation_angle.clamp(-90.0, 90.0),
                 align_to_streets,
+                lowered_streets: lowered_streets && !one_world,
                 vanilla_height: !existing_tall && (!disable_height_limit || existing_java),
                 disable_height_limit: existing_tall || (one_world && disable_height_limit),
                 aws_only_elevation,
@@ -3263,7 +3270,7 @@ fn gui_start_generation(
                 mob_spawning: crate::args::MobSpawning::from_str_lossy(&mob_spawning),
                 map_item,
                 // Frontend refuses previews for rotated worlds, skip the work there.
-                map_preview: !world_format.is_sandbox() && rotation_angle.abs() <= f64::EPSILON,
+                map_preview: !world_format.is_sandbox(),
                 signage: crate::args::SignageLevel::from_str_lossy(&signage),
                 // The settings toggle and the token together: the toggle is what
                 // the user turns off to keep a saved token without paying for the
@@ -3507,6 +3514,7 @@ fn gui_start_generation(
                 luanti_game,
                 ground_level: args.ground_level,
                 facades: crate::mapillary::FacadeJob::default(),
+                preview_turn: None,
             };
 
             // Calculate MC spawn coordinates from lat/lng if spawn point was provided
@@ -3638,7 +3646,7 @@ fn gui_start_generation(
                     generation_options.clone(),
                     osm_parser::OutlineSuppression::new(),
                     osm_parser::PartGroups::new(),
-                    osm_parser::HousingRelationParts::new(),
+                    osm_parser::RelationPartGroups::new(),
                 ) {
                     emit_gui_error(&e);
                     return Err(e);
@@ -3767,7 +3775,7 @@ fn gui_start_generation(
                         mut xzbbox,
                         outline_suppression,
                         part_groups,
-                        housing_parts,
+                        relation_parts,
                     ) = osm_parser::parse_osm_data(
                         raw_data,
                         bbox,
@@ -3840,8 +3848,6 @@ fn gui_start_generation(
                     let mut args = args;
                     map_transformation::align::settle(&mut args, &parsed_elements, &xzbbox);
                     let turned = args.align_to_streets && args.rotation.abs() > f64::EPSILON;
-                    // As for a typed angle: the map preview covers the unturned area only.
-                    args.map_preview &= !turned;
                     let args = args;
                     let mut generation_options = generation_options.clone();
                     if turned {
@@ -3855,6 +3861,8 @@ fn gui_start_generation(
 
                     // Apply rotation if specified
                     if args.rotation.abs() > f64::EPSILON {
+                        generation_options.preview_turn =
+                            Some((args.rotation.clamp(-90.0, 90.0), xzbbox.clone()));
                         map_transformation::rotate::rotate_world(
                             args.rotation.clamp(-90.0, 90.0),
                             &mut parsed_elements,
@@ -3873,7 +3881,7 @@ fn gui_start_generation(
                         generation_options.clone(),
                         outline_suppression,
                         part_groups,
-                        housing_parts,
+                        relation_parts,
                     ) {
                         eprintln!("World generation failed: {e}");
                         send_log(LogLevel::Error, &format!("World generation failed: {e}"));

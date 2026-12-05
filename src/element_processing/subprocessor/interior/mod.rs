@@ -50,6 +50,9 @@ pub struct InteriorRequest<'a> {
     /// The slab between storeys, which a light may replace.
     pub floor_block: Block,
     pub seed: u64,
+    /// Cells open to the air, such as loggias, on storeys from `outdoor_from` up.
+    pub outdoor: &'a [(i32, i32)],
+    pub outdoor_from: i32,
 }
 
 /// Per-storey settings shared by the furnishers.
@@ -86,12 +89,15 @@ pub fn generate_building_interior(editor: &mut WorldEditor, req: &InteriorReques
                 .fold(0.0, f64::max)
         })
         .collect();
+    let outdoor: HashSet<(i32, i32)> = req.outdoor.iter().copied().collect();
     let own_at = |floor_rel: i32| -> Vec<(i32, i32)> {
         let floor_m = (floor_rel - req.start_y_offset) as f64 / req.scale.max(0.01);
         req.footprint
             .iter()
             .zip(&claimed_to)
-            .filter(|(_, &top)| top <= floor_m + 1.0)
+            .filter(|(cell, &top)| {
+                top <= floor_m + 1.0 && (floor_rel < req.outdoor_from || !outdoor.contains(cell))
+            })
             .map(|(&cell, _)| cell)
             .collect()
     };
@@ -505,10 +511,14 @@ mod tests {
             road_mask: &road,
             building_footprints: &footprints,
             group_members: &groups,
-            housing_relation_parts: &Default::default(),
+            relation_part_groups: &Default::default(),
             neighbour_heights: crate::element_processing::buildings::no_neighbour_heights(),
+            party_tops: crate::element_processing::buildings::no_party_tops(),
             inset_plan: crate::element_processing::buildings::no_inset_plan(),
+            row_runs: crate::element_processing::buildings::no_row_runs(),
             interior_uses: &index,
+            streets: None,
+            eras: None,
         };
         let args = interior_args();
         for e in elements {
@@ -1021,10 +1031,14 @@ mod tests {
             road_mask: &road,
             building_footprints: &footprints,
             group_members: &groups,
-            housing_relation_parts: &Default::default(),
+            relation_part_groups: &Default::default(),
             neighbour_heights: crate::element_processing::buildings::no_neighbour_heights(),
+            party_tops: crate::element_processing::buildings::no_party_tops(),
             inset_plan: crate::element_processing::buildings::no_inset_plan(),
+            row_runs: crate::element_processing::buildings::no_row_runs(),
             interior_uses: InteriorUseIndex::empty(),
+            streets: None,
+            eras: None,
         };
         generate_buildings(
             &mut editor,
