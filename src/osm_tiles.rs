@@ -579,6 +579,13 @@ fn read_tiles(
     }
 
     if tiles_read == 0 {
+        // When every archive lists the cells it holds, the index is the whole map: a box none
+        // of them has a tile for is open sea, empty in Overpass too. Without cells it may be a gap.
+        let whole_map = !manifest.archives.is_empty()
+            && manifest.archives.iter().all(|a| !a.cells.is_empty());
+        if whole_map {
+            return Ok((OsmData::empty(), 0, 0, built));
+        }
         return Err("the tile archive has no data for this area".into());
     }
 
@@ -1267,6 +1274,47 @@ mod tests {
         let m = manifest(&client, dir.path().to_str().unwrap()).unwrap();
         assert_eq!((m.zoom, m.archives[0].file.as_str()), (13, "ro.pmtiles"));
         assert!(manifest(&client, dir.path().join("none").to_str().unwrap()).is_err());
+    }
+
+    /// A box at (40, -40), the open Atlantic, about one 512-block region.
+    fn open_sea() -> LLBBox {
+        LLBBox::new(40.0, -40.0, 40.0046, -39.994).unwrap()
+    }
+
+    fn local_index(json: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("archives.json"), json).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_sea_under_a_cell_index_is_empty_not_a_miss() {
+        // Every archive lists its cells, and none holds the box's: the archive has nothing
+        // there, so Overpass (which leaves the sea out too) would only be asked in vain.
+        let dir = local_index(
+            r#"{"zoom":13,"cell_zoom":6,"archives":[{"file":"na.pmtiles","cells":[1489],"min_lat":-47,"min_lon":-180,"max_lat":84,"max_lon":180}]}"#,
+        );
+        let (data, tiles, bytes, _) =
+            read_tiles(open_sea(), dir.path().to_str().unwrap(), AREA_KM2_AT_SCALE_1)
+                .expect("open sea under a cell index is an empty result");
+        assert_eq!((tiles, bytes), (0, 0));
+        assert!(data.elements().is_empty());
+    }
+
+    #[test]
+    fn a_box_no_cell_less_archive_reaches_is_still_a_miss() {
+        // Without cells an archive only says its bbox, which cannot tell sea from a gap.
+        let dir = local_index(
+            r#"{"zoom":13,"archives":[{"file":"ro.pmtiles","min_lat":43.6,"min_lon":20.2,"max_lat":48.3,"max_lon":29.7}]}"#,
+        );
+        let Err(e) = read_tiles(open_sea(), dir.path().to_str().unwrap(), AREA_KM2_AT_SCALE_1)
+        else {
+            panic!("a box outside a cell-less index read as empty");
+        };
+        assert!(e.contains("has no data for this area"), "{e}");
+        // An empty index holds no map at all.
+        let dir = local_index(r#"{"zoom":13,"archives":[]}"#);
+        assert!(read_tiles(open_sea(), dir.path().to_str().unwrap(), AREA_KM2_AT_SCALE_1).is_err());
     }
 
     #[test]
