@@ -201,6 +201,47 @@ pub fn wanted_regions(movers: &[Mover], reach: f64, lead: f64) -> Vec<(i32, i32)
     out.into_iter().map(|(r, _)| r).collect()
 }
 
+/// Slower than this a player's land is generated before they reach it; only faster ones
+/// (elytra, a plane) get a corridor fetched ahead. Blocks per second.
+pub const CORRIDOR_MIN_SPEED: f64 = 20.0;
+/// Half-width of the corridor and the spacing of its samples, in blocks.
+const CORRIDOR_HALF: f64 = 256.0;
+
+/// Regions along the heading of every fast mover for the next `lead` seconds, nearest
+/// first: their inputs are worth downloading before generation gets to them.
+pub fn corridor_regions(movers: &[Mover], lead: f64) -> Vec<(i32, i32)> {
+    let mut at: Vec<(f64, (i32, i32))> = Vec::new();
+    for m in movers {
+        let speed = m.vx.hypot(m.vz);
+        if speed < CORRIDOR_MIN_SPEED {
+            continue;
+        }
+        let (ux, uz) = (m.vx / speed, m.vz / speed);
+        let reach = speed * lead;
+        let mut s = 0.0;
+        while s <= reach + CORRIDOR_HALF {
+            let s_here = s.min(reach);
+            let (px, pz) = (m.x + ux * s_here, m.z + uz * s_here);
+            let span = |c: f64| {
+                let lo = ((c - CORRIDOR_HALF).floor() as i32).div_euclid(512);
+                let hi = ((c + CORRIDOR_HALF).floor() as i32 - 1).div_euclid(512);
+                lo..=hi
+            };
+            for rx in span(px) {
+                for rz in span(pz) {
+                    at.push((s_here, (rx, rz)));
+                }
+            }
+            s += CORRIDOR_HALF;
+        }
+    }
+    at.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut seen = std::collections::HashSet::new();
+    at.into_iter()
+        .filter_map(|(_, r)| seen.insert(r).then_some(r))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +327,53 @@ mod tests {
         let pos = |r: (i32, i32)| east.iter().position(|x| *x == r).unwrap();
         assert!(pos((1, 0)) < pos((-1, 0)));
         assert!(east.contains(&(2, 0)));
+    }
+
+    fn mover(x: f64, z: f64, vx: f64, vz: f64) -> Mover {
+        Mover { x, z, vx, vz }
+    }
+
+    #[test]
+    fn a_slow_player_gets_no_corridor() {
+        assert!(corridor_regions(&[mover(256.0, 256.0, 5.0, 0.0)], 20.0).is_empty());
+    }
+
+    #[test]
+    fn the_corridor_runs_ahead_for_the_whole_lead() {
+        // 500 km/h east for 20 s: 2778 blocks, regions 0..=5 on row 0.
+        let c = corridor_regions(&[mover(256.0, 256.0, 138.9, 0.0)], 20.0);
+        for rx in 0..=5 {
+            assert!(c.contains(&(rx, 0)), "missing region {rx},0 in {c:?}");
+        }
+        assert!(!c.iter().any(|&(rx, _)| rx < 0), "nothing behind: {c:?}");
+        assert!(!c.contains(&(7, 0)), "nothing past the lead: {c:?}");
+        // Nearest first.
+        let pos = |r: (i32, i32)| c.iter().position(|x| *x == r).unwrap();
+        assert!(pos((1, 0)) < pos((3, 0)) && pos((3, 0)) < pos((5, 0)));
+    }
+
+    #[test]
+    fn the_corridor_is_one_footprint_wide() {
+        // Down the middle of row 0, the +-256 footprint stays inside it.
+        let c = corridor_regions(&[mover(256.0, 256.0, 100.0, 0.0)], 20.0);
+        assert!(c.iter().all(|&(_, rz)| rz == 0), "{c:?}");
+        // On the row edge it takes both rows.
+        let edge = corridor_regions(&[mover(256.0, 0.0, 100.0, 0.0)], 20.0);
+        assert!(edge.contains(&(2, -1)) && edge.contains(&(2, 0)), "{edge:?}");
+    }
+
+    #[test]
+    fn two_flyers_share_one_list_without_repeats() {
+        let c = corridor_regions(
+            &[
+                mover(256.0, 256.0, 100.0, 0.0),
+                mover(256.0, 256.0, 100.0, 0.0),
+            ],
+            20.0,
+        );
+        let mut sorted = c.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), c.len());
     }
 }

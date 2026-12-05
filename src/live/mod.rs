@@ -7,6 +7,7 @@
 pub mod lan;
 pub mod mojang;
 pub mod plan;
+pub mod prefetch;
 pub mod rcon;
 pub mod region;
 pub mod server;
@@ -756,6 +757,8 @@ struct Live<'a> {
     touched: HashSet<(i32, i32)>,
     journal: Journal,
     workers: tiles::Workers,
+    /// Downloads ahead of fast players; none when its staging world could not be made.
+    prefetch: Option<prefetch::Prefetcher>,
     /// Just under the build limit, where a player waits for the chunk below to load.
     top_y: i32,
     view: i32,
@@ -881,6 +884,41 @@ impl Live<'_> {
             },
         );
         Ok(())
+    }
+
+    /// Collects finished prefetches and starts the next one along a fast player's heading,
+    /// on a region no tile has yet.
+    fn prefetch_ahead(&mut self, movers: &[plan::Mover]) {
+        let Some(p) = self.prefetch.as_mut() else {
+            return;
+        };
+        while let Some(f) = p.try_recv() {
+            match f.result {
+                Ok(()) => println!(
+                    "[live] Prefetched region {},{} in {:.1} s.",
+                    f.rx, f.rz, f.secs
+                ),
+                Err(e) => println!("[live] Prefetch of region {},{}: {e}", f.rx, f.rz),
+            }
+        }
+        let corridor = plan::corridor_regions(movers, prefetch::LEAD_SECS);
+        let (regions, workers) = (&self.regions, &self.workers);
+        let Some(r) = p
+            .queue
+            .pick(&corridor, |r| !regions.needs_tile(r) || workers.is_running(r))
+        else {
+            return;
+        };
+        if let Ok((_, bbox)) = tiles::region_bbox(&self.proj, r.0, r.1) {
+            p.dispatch(tiles::Job {
+                rx: r.0,
+                rz: r.1,
+                bbox,
+            });
+        } else {
+            p.queue.start(r);
+            p.queue.finish();
+        }
     }
 
     /// Starts tiles for the most urgent regions while workers are free.
@@ -1344,6 +1382,14 @@ fn run(cfg: Config, mut args: Args, reporter: &Reporter) -> Result<(), String> {
     };
     let flags = tiles::tile_flags(&args, &manifest);
     let next_map = crate::map_item::next_map_id(&WorldLayout::of(&world_dir).maps_dir(&world_dir));
+    let prefetcher = prefetch::Prefetcher::new(
+        &world_dir,
+        workers_n,
+        flags.clone(),
+        tiles::tile_env(&args),
+    )
+    .map_err(|e| eprintln!("[live] No prefetch this session: {e}"))
+    .ok();
     let workers = tiles::Workers::new(
         &world_dir,
         workers_n,
@@ -1360,6 +1406,7 @@ fn run(cfg: Config, mut args: Args, reporter: &Reporter) -> Result<(), String> {
         touched: HashSet::new(),
         journal,
         workers,
+        prefetch: prefetcher,
         top_y: if manifest.disable_height_limit {
             crate::world_utils::TALL_DATAPACK_FULL_RANGE.1 - 2
         } else {
@@ -1422,6 +1469,9 @@ fn run(cfg: Config, mut args: Args, reporter: &Reporter) -> Result<(), String> {
     });
 
     live.workers.kill_all();
+    if let Some(p) = &live.prefetch {
+        p.kill();
+    }
     reporter.say("saving", "Saving the world", None);
     let journal = std::mem::take(&mut live.journal);
     if lock.is_none() {
@@ -2009,6 +2059,7 @@ fn session_loop(
             }
         }
         live.dispatch(&wanted, true);
+        live.prefetch_ahead(&movers);
         let waiting = wanted
             .iter()
             .filter(|r| live.regions.needs_tile(**r) && !live.workers.is_running(**r))

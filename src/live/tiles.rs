@@ -391,41 +391,50 @@ impl WorkerCtx {
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log);
-        super::server::detach(&mut cmd);
-        let started = Instant::now();
-        let spawned = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start a tile: {e}"))?;
-        *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(spawned);
-        let status = loop {
-            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(child) = guard.as_mut() else {
-                return Err("cancelled".to_string());
-            };
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    *guard = None;
-                    break status;
-                }
-                Ok(None) if started.elapsed() > TILE_DEADLINE => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    *guard = None;
-                    return Err("the tile took too long".to_string());
-                }
-                Ok(None) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-            drop(guard);
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        };
-        if !status.success() {
-            return Err(
-                last_error(&log_path).unwrap_or_else(|| format!("the tile failed ({status})"))
-            );
-        }
+        run_child(cmd, &self.child, &log_path)?;
         collect(&self.staging, job.rx, job.rz)
     }
+}
+
+/// Runs `cmd` in the `slot` the session kills on shutdown, stopping it past the tile
+/// deadline. A failure is the last error line it wrote to `log_path`.
+pub(super) fn run_child(
+    mut cmd: Command,
+    slot: &Mutex<Option<Child>>,
+    log_path: &Path,
+) -> Result<(), String> {
+    super::server::detach(&mut cmd);
+    let started = Instant::now();
+    let spawned = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start a tile: {e}"))?;
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(spawned);
+    let status = loop {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(child) = guard.as_mut() else {
+            return Err("cancelled".to_string());
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                *guard = None;
+                break status;
+            }
+            Ok(None) if started.elapsed() > TILE_DEADLINE => {
+                let _ = child.kill();
+                let _ = child.wait();
+                *guard = None;
+                return Err("the tile took too long".to_string());
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    if !status.success() {
+        return Err(last_error(log_path).unwrap_or_else(|| format!("the tile failed ({status})")));
+    }
+    Ok(())
 }
 
 /// The last error line a tile printed, for the status line.
