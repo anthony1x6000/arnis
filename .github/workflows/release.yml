@@ -29,6 +29,9 @@ jobs:
             asset_name: arnis-mac-arm64
 
     runs-on: ${{ matrix.os }}
+    # A fork without the SignPath token ships the Windows exe unsigned.
+    env:
+      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
     # Windows also waits for the signing request to be approved in SignPath.
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 45 }}
 
@@ -99,7 +102,7 @@ jobs:
         TAG: ${{ github.event.release.tag_name }}
 
     - name: Sign Windows executable with SignPath
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && env.HAS_SIGNPATH == 'true'
       uses: signpath/github-action-submit-signing-request@v3
       with:
         api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -115,7 +118,7 @@ jobs:
           version: ${{ toJSON(steps.version.outputs.version) }}
 
     - name: Replace unsigned Windows executable with the signed one
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && env.HAS_SIGNPATH == 'true'
       run: Move-Item -Force target/release/signed/${{ matrix.asset_name }} target/release/${{ matrix.asset_name }}
 
     - name: Upload artifact
@@ -168,6 +171,8 @@ jobs:
     needs: [build, create-universal-macos]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
@@ -205,4 +210,4 @@ jobs:
           builds/linux/arnis-linux-appimage.tar.gz
           builds/macos/arnis-mac-universal.tar.gz
       env:
-        GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
