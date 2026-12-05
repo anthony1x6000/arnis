@@ -1534,19 +1534,14 @@ impl Ground {
     /// Used by the rotation operator to update elevation after rotating.
     pub fn set_elevation_data(
         &mut self,
-        heights: Vec<Vec<f64>>,
+        heights: Vec<Vec<f32>>,
         grid_width: usize,
         grid_height: usize,
         world_width: usize,
         world_height: usize,
     ) {
         if let Some(ref mut data) = self.elevation_data {
-            // Rotation operators build a fresh f64 work grid; downcast here to
-            // match `ElevationData::heights`'s f32 storage layout.
-            data.heights = heights
-                .into_iter()
-                .map(|row| row.into_iter().map(|v| v as f32).collect())
-                .collect();
+            data.heights = heights;
             data.width = grid_width;
             data.height = grid_height;
             data.world_width = world_width;
@@ -1604,6 +1599,19 @@ impl Ground {
         self.rotation_mask = Some(mask);
     }
 
+    /// In a turned world, a block turned back onto the map and the area's extent there.
+    pub fn unturned(&self, x: i32, z: i32) -> Option<((f64, f64), [i32; 4])> {
+        let m = self.rotation_mask.as_ref()?;
+        let (dx, dz) = (f64::from(x) - m.cx, f64::from(z) - m.cz);
+        Some((
+            (
+                dx * m.cos + dz * m.neg_sin + m.cx,
+                -dx * m.neg_sin + dz * m.cos + m.cz,
+            ),
+            [m.orig_min_x, m.orig_min_z, m.orig_max_x, m.orig_max_z],
+        ))
+    }
+
     /// Returns `true` if the coordinate is inside the rotated original bbox.
     /// When no rotation was applied, always returns `true`.
     #[inline(always)]
@@ -1617,13 +1625,13 @@ impl Ground {
         let dz = z as f64 - mask.cz;
         let orig_x = dx * mask.cos + dz * mask.neg_sin + mask.cx;
         let orig_z = -dx * mask.neg_sin + dz * mask.cos + mask.cz;
-        // Allow a tiny tolerance so points that land infinitesimally outside the
-        // integer bbox due to floating-point rounding are still considered inside.
-        const EPSILON: f64 = 1.0e-9;
-        orig_x >= mask.orig_min_x as f64 - EPSILON
-            && orig_x <= mask.orig_max_x as f64 + EPSILON
-            && orig_z >= mask.orig_min_z as f64 - EPSILON
-            && orig_z <= mask.orig_max_z as f64 + EPSILON
+        // Every column whose square touches the turned area, as its outline keeps them: half
+        // a block to the area's edge plus the column's own reach across the turned axes.
+        let reach = 0.5 + 0.5 * (mask.cos.abs() + mask.neg_sin.abs()) + 1.0e-9;
+        orig_x >= mask.orig_min_x as f64 - reach
+            && orig_x <= mask.orig_max_x as f64 + reach
+            && orig_z >= mask.orig_min_z as f64 - reach
+            && orig_z <= mask.orig_max_z as f64 + reach
     }
 
     pub fn save_land_cover_debug_image(&self, filename: &str) {
