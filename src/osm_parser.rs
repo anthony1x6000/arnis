@@ -4021,7 +4021,7 @@ mod outline_suppression_tests {
             &ways,
             &nodes,
             &mut PartGroups::new(),
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         )
     }
 
@@ -4125,7 +4125,7 @@ mod outline_suppression_tests {
                 &ways,
                 &nodes,
                 &mut PartGroups::new(),
-                &mut HousingRelationParts::new(),
+                &mut RelationPartGroups::new(),
             )
         };
         let tower = run(&[1]);
